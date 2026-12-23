@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use crate::core::domain::{CandidateKind, ForgetReport, ScopeUri};
 use crate::core::error::Result;
+use crate::store::schema::add_tombstone;
 use crate::store::{scope_params, MemoryStore};
 
 impl MemoryStore {
@@ -102,25 +103,17 @@ impl MemoryStore {
             report.deleted_events +=
                 tx.execute("DELETE FROM memory_events WHERE id = ?1", params![event_id])?;
             purge_record_artifacts(&tx, event_id, &mut affected_entities, &mut report)?;
+            add_tombstone(&tx, event_id)?;
         }
 
         for item_id in &matched_item_ids {
             report.deleted_items +=
                 tx.execute("DELETE FROM memory_items WHERE id = ?1", params![item_id])?;
             purge_record_artifacts(&tx, item_id, &mut affected_entities, &mut report)?;
+            add_tombstone(&tx, item_id)?;
         }
 
-        for entity_id in affected_entities {
-            tx.execute(
-                "DELETE FROM memory_entities
-                 WHERE id = ?1
-                   AND NOT EXISTS (
-                       SELECT 1 FROM memory_links
-                       WHERE source_id = ?1 OR target_id = ?1
-                   )",
-                params![entity_id],
-            )?;
-        }
+        delete_orphaned_entities(&tx, affected_entities)?;
 
         tx.commit()?;
         Ok(report)
@@ -143,6 +136,44 @@ impl MemoryStore {
         }
         Ok(())
     }
+}
+
+fn delete_orphaned_entities(tx: &Transaction<'_>, entity_ids: HashSet<String>) -> Result<()> {
+    for entity_id in entity_ids {
+        tx.execute(
+            "DELETE FROM memory_entities
+             WHERE id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM memory_links
+                   WHERE source_id = ?1 OR target_id = ?1
+               )",
+            params![entity_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes every local event and item that has a tombstone. Returns how many were deleted.
+pub(crate) fn apply_tombstones(tx: &Transaction<'_>) -> Result<usize> {
+    let ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM memory_events WHERE id IN (SELECT record_id FROM memory_tombstones)
+             UNION
+             SELECT id FROM memory_items WHERE id IN (SELECT record_id FROM memory_tombstones)",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
+    let mut report = ForgetReport::default();
+    let mut affected_entities: HashSet<String> = HashSet::new();
+    for id in &ids {
+        tx.execute("DELETE FROM memory_events WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM memory_items WHERE id = ?1", params![id])?;
+        purge_record_artifacts(tx, id, &mut affected_entities, &mut report)?;
+    }
+    delete_orphaned_entities(tx, affected_entities)?;
+    Ok(ids.len())
 }
 
 fn purge_record_artifacts(

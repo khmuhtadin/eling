@@ -142,7 +142,22 @@ CREATE TABLE IF NOT EXISTS author_trust (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (author_id, domain)
 );
+
+CREATE TABLE IF NOT EXISTS memory_tombstones (
+    record_id TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL
+);
 "#;
+
+/// Records that an event or item was deleted here, so `migrate-db` on another
+/// machine deletes it too instead of importing it back.
+pub(crate) fn add_tombstone(conn: &Connection, record_id: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO memory_tombstones (record_id, deleted_at) VALUES (?1, ?2)",
+        params![record_id, crate::core::domain::now_iso8601()],
+    )?;
+    Ok(())
+}
 
 pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let sql = format!("PRAGMA table_info({table})");

@@ -83,6 +83,10 @@ pub(super) fn import_events(
 
     for row in rows {
         let evt = row?;
+        if is_tombstoned(tx, &evt.id)? {
+            report.skipped_events += 1;
+            continue;
+        }
         let scope_uri = rewrite_scope(&evt.scope_uri, rewrite_legacy_personal);
         let exists: Option<i64> = tx
             .query_row(
@@ -218,6 +222,10 @@ pub(super) fn import_items(
 
     for row in rows {
         let item = row?;
+        if is_tombstoned(tx, &item.id)? {
+            report.skipped_items += 1;
+            continue;
+        }
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM memory_items WHERE id = ?1 LIMIT 1",
@@ -226,6 +234,12 @@ pub(super) fn import_items(
             )
             .optional()?;
         if exists.is_some() {
+            // The other machine retired this item (superseded, archived): retire it here too.
+            report.updated_items += tx.execute(
+                "UPDATE memory_items SET status = ?2, valid_to = ?3
+                 WHERE id = ?1 AND status = 'active' AND ?2 != 'active'",
+                params![item.id, item.status, item.valid_to],
+            )?;
             report.skipped_items += 1;
             continue;
         }
@@ -269,4 +283,15 @@ pub(super) fn import_items(
         report.imported_items += 1;
     }
     Ok(())
+}
+
+fn is_tombstoned(tx: &Transaction<'_>, record_id: &str) -> Result<bool> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM memory_tombstones WHERE record_id = ?1 LIMIT 1",
+            params![record_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }

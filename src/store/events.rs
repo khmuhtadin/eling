@@ -312,6 +312,7 @@ impl MemoryStore {
         let tx = self.conn.unchecked_transaction()?;
         for id in event_ids {
             deleted += tx.execute("DELETE FROM memory_events WHERE id = ?1", params![id])?;
+            crate::store::schema::add_tombstone(&tx, id)?;
             tx.execute("DELETE FROM fts_memories WHERE record_id = ?1", params![id])?;
             tx.execute("DELETE FROM fts_chunks WHERE record_id = ?1", params![id])?;
             tx.execute(

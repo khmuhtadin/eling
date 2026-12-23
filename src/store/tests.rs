@@ -303,3 +303,80 @@ fn write_path_and_existing_db_redaction_scrub_secrets_and_fts() -> Result<()> {
     assert!(store.search_fts("legacySecret999", &scope, 10)?.is_empty());
     Ok(())
 }
+
+fn sync_test_item(store: &MemoryStore, scope: &ScopeUri, content: &str) -> Result<String> {
+    Ok(store
+        .insert_item(NewMemoryItem {
+            item_type: ItemType::SemanticFact,
+            scope_uri: scope.clone(),
+            author_id: "me".to_string(),
+            content: content.to_string(),
+            source_event_ids: vec![],
+            valid_from: None,
+            valid_to: None,
+            supersedes_id: None,
+            confidence: 0.9,
+            verification_status: VerificationStatus::UserConfirmed,
+        })?
+        .id)
+}
+
+fn item_status(store: &MemoryStore, id: &str) -> Result<Option<String>> {
+    Ok(store.get_item(id)?.map(|item| item.status.as_str().to_string()))
+}
+
+#[test]
+fn import_propagates_forget_between_two_stores() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path_a, path_b) = (dir.path().join("a.db"), dir.path().join("b.db"));
+    let a = MemoryStore::open(&path_a)?;
+    let b = MemoryStore::open(&path_b)?;
+    let scope = ScopeUri::default_personal("sync");
+
+    let secret = sync_test_item(&a, &scope, "ZebraVault holds a temporary API key")?;
+    let kept = sync_test_item(&a, &scope, "Deploys run from the main branch")?;
+    b.import_from_db(&path_a, false)?;
+    assert!(b.get_item(&secret)?.is_some());
+
+    b.forget_matching("ZebraVault", &scope)?;
+
+    // The forgotten item must not come back from the machine that still has it.
+    let report = b.import_from_db(&path_a, false)?;
+    assert_eq!(report.imported_items, 0);
+    assert!(b.get_item(&secret)?.is_none());
+
+    // And the machine that still has it must lose it on the next merge.
+    let report = a.import_from_db(&path_b, false)?;
+    assert_eq!(report.applied_tombstones, 1);
+    assert!(a.get_item(&secret)?.is_none());
+    assert!(a.get_item(&kept)?.is_some());
+    assert!(a.search_fts("ZebraVault", &scope, 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn import_propagates_superseded_status() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path_a, path_b) = (dir.path().join("a.db"), dir.path().join("b.db"));
+    let a = MemoryStore::open(&path_a)?;
+    let b = MemoryStore::open(&path_b)?;
+    let scope = ScopeUri::default_personal("sync");
+
+    let old = sync_test_item(&a, &scope, "Test server uses port 7002")?;
+    b.import_from_db(&path_a, false)?;
+
+    let new = sync_test_item(&b, &scope, "Test server uses port 7999")?;
+    b.supersede_items(std::slice::from_ref(&old), &new, &scope, "2026-12-23T00:00:00Z")?;
+    assert_eq!(item_status(&b, &old)?.as_deref(), Some("superseded"));
+
+    let report = a.import_from_db(&path_b, false)?;
+    assert_eq!(report.updated_items, 1);
+    assert_eq!(item_status(&a, &old)?.as_deref(), Some("superseded"));
+    assert_eq!(item_status(&a, &new)?.as_deref(), Some("active"));
+
+    // A stale active copy must never revive an item that was retired elsewhere.
+    let report = b.import_from_db(&path_a, false)?;
+    assert_eq!(report.updated_items, 0);
+    assert_eq!(item_status(&b, &old)?.as_deref(), Some("superseded"));
+    Ok(())
+}

@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::core::domain::ScopeUri;
 use crate::core::error::Result;
+use crate::store::forget::apply_tombstones;
 use crate::store::MemoryStore;
 
 use import_records::{import_events, import_items};
@@ -22,6 +23,8 @@ pub struct MigrateDbReport {
     pub imported_entities: usize,
     pub imported_links: usize,
     pub imported_vectors: usize,
+    pub updated_items: usize,
+    pub applied_tombstones: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,6 +87,21 @@ impl MemoryStore {
         let mut report = MigrateDbReport::default();
         let tx = self.conn.unchecked_transaction()?;
 
+        if table_exists(&src, "memory_tombstones")? {
+            let mut stmt = src.prepare("SELECT record_id, deleted_at FROM memory_tombstones")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (record_id, deleted_at) = row?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO memory_tombstones (record_id, deleted_at)
+                     VALUES (?1, ?2)",
+                    params![record_id, deleted_at],
+                )?;
+            }
+            report.applied_tombstones = apply_tombstones(&tx)?;
+        }
         if table_exists(&src, "memory_events")? {
             import_events(&src, &tx, rewrite_legacy_personal, &mut report)?;
         }
