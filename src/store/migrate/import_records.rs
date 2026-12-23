@@ -106,6 +106,14 @@ pub(super) fn import_events(
             )
             .optional()?;
         if exists.is_some() {
+            // Another machine already consolidated this event: do not consolidate it again here.
+            if let Some(consolidated_at) = &evt.consolidated_at {
+                tx.execute(
+                    "UPDATE memory_events SET consolidated_at = ?2
+                     WHERE id = ?1 AND consolidated_at IS NULL",
+                    params![evt.id, consolidated_at],
+                )?;
+            }
             report.skipped_events += 1;
             continue;
         }

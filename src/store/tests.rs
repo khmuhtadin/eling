@@ -380,3 +380,32 @@ fn import_propagates_superseded_status() -> Result<()> {
     assert_eq!(item_status(&b, &old)?.as_deref(), Some("superseded"));
     Ok(())
 }
+
+#[test]
+fn import_propagates_consolidated_marker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path_a, path_b) = (dir.path().join("a.db"), dir.path().join("b.db"));
+    let a = MemoryStore::open(&path_a)?;
+    let b = MemoryStore::open(&path_b)?;
+    let scope = ScopeUri::default_personal("sync");
+
+    let event = a.append_event(NewEvent {
+        session_id: "s1".to_string(),
+        scope_uri: scope.clone(),
+        author_id: "user".to_string(),
+        actor_role: ActorRole::User,
+        content_raw: "The deploy target is the Oracle host".to_string(),
+        occurred_at: Some("2026-12-23T08:00:00Z".to_string()),
+        verification_status: VerificationStatus::Unverified,
+        idempotency_key: None,
+    })?;
+    b.import_from_db(&path_a, false)?;
+    assert_eq!(b.list_unconsolidated_events(10)?.len(), 1);
+
+    a.mark_events_consolidated(std::slice::from_ref(&event.id), "2026-12-23T09:00:00Z")?;
+
+    // The other machine must not consolidate the same event a second time.
+    b.import_from_db(&path_a, false)?;
+    assert!(b.list_unconsolidated_events(10)?.is_empty());
+    Ok(())
+}
